@@ -71,6 +71,8 @@ This example uses the greeting service and key from the README in a fresh kernel
 | `icordis.transcript-copy` | NeutralTranscriptCopyPlugin, WilliamTranscriptCopyPlugin, or `ServiceProviderPlugin` with `AgentCopyService` |
 | `icordis.reasoning-presentation` | TypedReasoningPresentationPlugin or WilliamReasoningTranscriptPlugin |
 | `agent.continuation` | Optional ContinuationProviderPlugin; defaults to declining further work when user input is required |
+| `william.agent.execution-budget` | Optional AgentExecutionBudgetPlugin; each run gets its own turn and tool-call counter |
+| `icordis.agent-plugins` | Optional AgentPluginsBridgePlugin; loads Agent Plugins 1.0 packages into skill and MCP descriptors |
 | `context`, `system-prompt`, `observability` | RuntimeCompositionPlugin or individual provider plugins |
 | `permission`, `sandbox` | StandardPermissionPlugin or host policy |
 | `approval`, `transaction` | SafeApprovalPlugin or explicit host implementation |
@@ -88,7 +90,7 @@ RuntimeSessionEventLog is an append-only event log with trajectory, replay and f
 
 Prompt resources ship in the package. PromptStore supports an explicit bundle and development prompt directories. The compatibility prompts and data models preserve William's behavior; hosts can supply their own system prompts. No provider URL or API key is configured by default.
 
-`AgentConfiguration.maxIterations` and `maxToolCalls` are legacy compatibility fields, not enforced spending limits in the current semantic completion loop. Hosts needing monetary or hard execution budgets must enforce them in their model/tool providers. Per-tool timeout and cancellation are enforced independently.
+`AgentConfiguration.maxIterations` and `maxToolCalls` are legacy compatibility fields. Mount `AgentExecutionBudgetPlugin` to enforce per-run model-turn and tool-call limits; exhaustion finishes the run as incomplete. Hosts needing monetary budgets must still enforce them in their model/tool providers. Per-tool timeout and cancellation are enforced independently.
 
 ## Release strategy
 

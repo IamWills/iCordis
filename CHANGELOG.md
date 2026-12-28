@@ -1,12 +1,14 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0
 
 - Follow the lifecycle model of `@deepseek-ai/cordis` 4.3.0 in Swift. Serialize lifecycle mutations and reject recursive writes.
 - Add scope-owned tasks, cancellation and draining, late acquisition cleanup and diagnostic labels.
 - Refresh required service consumers and transitive dependants on provider changes. Reject cyclic replacements and continue teardown after cleanup failures.
 - Add `ConfigurablePlugin` and `Kernel.update(_:)` with validation, in-place acceptance, restart and rollback. Include `.updating` in exhaustive switches over `KernelPluginState`.
 - Hosts should re-resolve cached services after replacement. Restarting an agent loop can cancel active runs.
+- Load Agent Plugins 1.0 packages through `AgentPluginsBridgePlugin`, exposing skills and MCP descriptors as a runtime service.
+- Add optional `AgentExecutionBudgetPlugin` for per-run model-turn and tool-call limits. Exhaustion finishes the run as incomplete.
 
 ## 0.1.3
 
