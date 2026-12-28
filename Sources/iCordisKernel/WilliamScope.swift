@@ -66,8 +66,8 @@ public actor WilliamScope {
   }
 
   public func dispose() async throws {
+    defer { children.removeAll(keepingCapacity: false) }
     try await effects.dispose()
-    children.removeAll(keepingCapacity: false)
   }
 
   public func snapshot() async -> WilliamScopeSnapshot {

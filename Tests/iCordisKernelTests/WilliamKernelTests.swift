@@ -427,3 +427,212 @@ private struct MissingDependencyPlugin: WilliamPlugin {
 
   func apply(to context: PluginContext) async throws {}
 }
+
+extension WilliamKernelTests {
+  @Test func disposalDrainsLateAcquisitionAndReportsItsFailure() async throws {
+    let scope = EffectScope()
+    let recorder = StringRecorder()
+    let (started, signal) = AsyncStream<Void>.makeStream()
+    let (release, gate) = AsyncStream<Void>.makeStream()
+    try await scope.add(label: "base") { await recorder.append("base") }
+    let acquire = Task {
+      try await scope.acquire(label: "late") {
+        signal.finish()
+        for await _ in release {}
+        return {
+          await recorder.append("late")
+          throw ProbeError.rejected
+        }
+      }
+    }
+    for await _ in started {}
+    let disposal = Task { try await scope.dispose() }
+    while await scope.snapshot().state == .active { await Task.yield() }
+    let snapshot = await scope.snapshot()
+    #expect(snapshot.state == .disposing)
+    #expect(snapshot.pendingAcquisitions == ["late"])
+    gate.finish()
+    await #expect(throws: EffectScopeError.inactive(scopeID: scope.id)) { try await acquire.value }
+    await #expect(throws: EffectScopeError.self) { try await disposal.value }
+    #expect(await recorder.values() == ["late", "base"])
+    #expect(await scope.snapshot().state == .disposed)
+  }
+
+  @Test func taskCancellationPrecedesCleanup() async throws {
+    let recorder = StringRecorder()
+    let kernel = Kernel()
+    let plugin = TaskProbe(recorder: recorder)
+    try await kernel.mount(plugin)
+    let diagnostics = await kernel.diagnostics()
+    #expect(diagnostics.pluginScopes.first?.effects.runningTasks == ["watch"])
+    try await kernel.unmount(plugin.manifest.id)
+    #expect(await recorder.values() == ["cancelled", "released"])
+  }
+
+  @Test func replacementRefreshesOnlyBoundConsumers() async throws {
+    let kernel = Kernel()
+    let recorder = StringRecorder()
+    let base = GreetingProviderPlugin(value: "a")
+    let replacement = ServiceProviderPlugin(
+      id: "b", name: "B", service: GreetingService(value: "b"), key: TestServices.greeting)
+    try await kernel.mount(base)
+    try await kernel.mount(GreetingConsumerPlugin(recorder: recorder))
+    try await kernel.mount(replacement, conflictPolicy: .replace)
+    try await kernel.unmount(replacement.manifest.id)
+    #expect(await recorder.values() == [
+      "apply:a", "dispose:consumer", "apply:b", "dispose:consumer", "apply:a",
+    ])
+    try await kernel.mount(replacement, conflictPolicy: .replace)
+    try await kernel.unmount(base.manifest.id)
+    #expect(await recorder.values().count == 7)
+    try await kernel.shutdown()
+  }
+
+  @Test func concurrentReloadsAreSerialized() async throws {
+    let kernel = Kernel()
+    let plugin = GreetingProviderPlugin(value: "a")
+    try await kernel.mount(plugin)
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      for _ in 0..<16 {
+        group.addTask { _ = try await kernel.reload(plugin.manifest.id) }
+      }
+      try await group.waitForAll()
+    }
+    let snapshot = try await kernel.plugins.snapshot(for: plugin.manifest.id)
+    #expect(snapshot.activationCount == 17)
+    #expect(await kernel.services.snapshots().count == 1)
+  }
+
+  @Test func lifecycleCallbackCannotDeadlockWriter() async throws {
+    let kernel = Kernel()
+    let recorder = StringRecorder()
+    _ = try await kernel.events.on(KernelEvents.pluginLifecycle, owner: PluginID("observer")) { event in
+      guard event.state == .active else { return }
+      do { try await kernel.shutdown() }
+      catch KernelLifecycleError.recursiveMutation { await recorder.append("rejected") }
+    }
+    try await kernel.mount(GreetingProviderPlugin(value: "a"))
+    #expect(await recorder.values() == ["rejected"])
+  }
+
+  @Test func configurationValidatesUpdatesAndRestoresLastWorkingValue() async throws {
+    let kernel = Kernel()
+    let recorder = StringRecorder()
+    func plugin(_ value: String) -> ConfigProbe { ConfigProbe(value: value, recorder: recorder) }
+    try await kernel.mount(plugin("first"))
+    await #expect(throws: ProbeError.self) { try await kernel.update(plugin("invalid")) }
+    let live = try await kernel.update(plugin("live"))
+    #expect(live.activationCount == 1)
+    await #expect(throws: ProbeError.self) { try await kernel.update(plugin("broken")) }
+    #expect(await recorder.values() == ["first", "live", "live"])
+    let restarted = try await kernel.update(plugin("restart"))
+    #expect(restarted.state == .active)
+    #expect(restarted.activationCount == 3)
+    try await kernel.suspend(restarted.manifest.id)
+    let deferred = try await kernel.update(plugin("later"))
+    #expect(deferred.state == .suspended)
+    try await kernel.resume(restarted.manifest.id)
+    #expect(await recorder.values().last == "later")
+  }
+}
+
+private enum ProbeError: Error { case rejected }
+
+private struct TaskProbe: Plugin {
+  static let manifest = PluginManifest(id: PluginID("tasks"), name: "Tasks", version: SemanticVersion(1))
+  let recorder: StringRecorder
+
+  func apply(to context: PluginContext) async throws {
+    try await context.effect(label: "resource") { await recorder.append("released") }
+    try await context.task(label: "watch") {
+      let (events, continuation) = AsyncStream<Void>.makeStream()
+      defer { continuation.finish() }
+      for await _ in events {}
+      if Task.isCancelled { await recorder.append("cancelled") }
+    }
+  }
+}
+
+private struct ConfigProbe: ConfigurablePlugin {
+  static let manifest = PluginManifest(id: PluginID("config"), name: "Config", version: SemanticVersion(1))
+  let value: String
+  let recorder: StringRecorder
+
+  func validateConfiguration() async throws {
+    if value == "invalid" { throw ProbeError.rejected }
+  }
+
+  func acceptConfiguration(_ candidate: Self) async throws -> Bool {
+    guard candidate.value == "live" else { return false }
+    await recorder.append(candidate.value)
+    return true
+  }
+
+  func apply(to context: PluginContext) async throws {
+    if value == "broken" { throw ProbeError.rejected }
+    await recorder.append(value)
+  }
+}
+
+extension WilliamKernelTests {
+  @Test func cyclicReplacementRollsBackBeforeRestartingConsumers() async throws {
+    let kernel = Kernel()
+    let other = ServiceKey<GreetingService>(ServiceID("other"))
+    try await kernel.mount(GreetingProviderPlugin(value: "base"))
+    let consumer = ServiceProviderPlugin(
+      id: "reader", name: "Reader", service: GreetingService(value: "other"), key: other,
+      requiredServices: [TestServices.greeting.id])
+    try await kernel.mount(consumer)
+    let cycle = ServiceProviderPlugin(
+      id: "cycle", name: "Cycle", service: GreetingService(value: "cycle"),
+      key: TestServices.greeting, requiredServices: [other.id])
+    await #expect(throws: KernelLifecycleError.cyclicReplacement(cycle.manifest.id)) {
+      try await kernel.mount(cycle, conflictPolicy: .replace)
+    }
+    #expect(try await kernel.services.resolve(TestServices.greeting).value == "base")
+    #expect(try await kernel.plugins.snapshot(for: consumer.manifest.id).activationCount == 1)
+    try await kernel.shutdown()
+  }
+
+  @Test func cleanupFailureDoesNotStrandDependantsOrProviders() async throws {
+    let kernel = Kernel()
+    let plugin = ServiceProviderPlugin(
+      id: "fault", name: "Fault", service: GreetingService(value: "base"),
+      key: TestServices.greeting, dispose: { throw ProbeError.rejected })
+    try await kernel.mount(plugin)
+    try await kernel.mount(GreetingConsumerPlugin(recorder: StringRecorder()))
+    await #expect(throws: EffectScopeError.self) { try await kernel.unmount(plugin.manifest.id) }
+    #expect(await kernel.services.snapshots().isEmpty)
+    #expect(try await kernel.plugins.snapshot(for: plugin.manifest.id).state == .unloaded)
+    let pending = try await kernel.plugins.snapshot(for: GreetingConsumerPlugin.manifest.id)
+    #expect(pending.missingServices == [TestServices.greeting.id])
+    try await kernel.mount(GreetingProviderPlugin(value: "next"))
+    #expect(try await kernel.plugins.snapshot(for: pending.manifest.id).state == .active)
+  }
+}
+
+extension WilliamKernelTests {
+  @Test func replacementRefreshesTransitiveServicesAndRestoresThemOnce() async throws {
+    let kernel = Kernel()
+    let derived = ServiceKey<GreetingService>(ServiceID("derived"))
+    let finalKey = ServiceKey<GreetingService>(ServiceID("last"))
+    let middle = ServiceProviderPlugin(
+      id: "middle", name: "Middle", service: GreetingService(value: "m"), key: derived,
+      requiredServices: [TestServices.greeting.id])
+    let last = ServiceProviderPlugin(
+      id: "last", name: "Last", service: GreetingService(value: "l"), key: finalKey,
+      requiredServices: [derived.id, TestServices.greeting.id])
+    try await kernel.mount(last)
+    try await kernel.mount(middle)
+    try await kernel.mount(GreetingProviderPlugin(value: "a"))
+    let replacement = ServiceProviderPlugin(
+      id: "b", name: "B", service: GreetingService(value: "b"), key: TestServices.greeting)
+    try await kernel.mount(replacement, conflictPolicy: .replace)
+    try await kernel.unmount(replacement.manifest.id)
+    for id in [middle.manifest.id, last.manifest.id] {
+      #expect(try await kernel.plugins.snapshot(for: id).activationCount == 3)
+    }
+    try await kernel.shutdown()
+    #expect(await kernel.services.snapshots().isEmpty)
+  }
+}

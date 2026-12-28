@@ -22,8 +22,15 @@ public struct EffectScopeSnapshot: Sendable, Equatable {
   public let id: UUID
   public let state: EffectScopeState
   public let effects: [EffectSnapshot]
+  public let runningTasks: [String]
+  public let pendingAcquisitions: [String]
 
-  public init(id: UUID, state: EffectScopeState, effects: [EffectSnapshot]) {
+  public init(
+    id: UUID, state: EffectScopeState, effects: [EffectSnapshot],
+    runningTasks: [String] = [], pendingAcquisitions: [String] = []
+  ) {
+    self.runningTasks = runningTasks
+    self.pendingAcquisitions = pendingAcquisitions
     self.id = id
     self.state = state
     self.effects = effects
@@ -45,6 +52,8 @@ public enum EffectScopeError: Error, LocalizedError, Sendable, Equatable {
 }
 
 public actor EffectScope {
+  @TaskLocal static var executingScope: UUID?
+
   private struct Entry: Sendable {
     let label: String
     let order: UInt64
@@ -55,6 +64,10 @@ public actor EffectScope {
   private var state: EffectScopeState = .active
   private var nextOrder: UInt64 = 0
   private var entries: [Entry] = []
+  private var tasks: [UUID: (label: String, task: Task<Void, Never>)] = [:]
+  private var acquisitions: [UUID: String] = [:]
+  private var drained: CheckedContinuation<Void, Never>?
+  private var lateFailures: [String] = []
   private var disposalTask: Task<[String], Never>?
 
   public init(id: UUID = UUID()) {
@@ -69,6 +82,21 @@ public actor EffectScope {
     nextOrder += 1
   }
 
+  /// The operation must cooperate with cancellation and must not await its own teardown.
+  @discardableResult
+  public func task(
+    label: String, operation: @escaping @Sendable () async -> Void
+  ) throws -> Task<Void, Never> {
+    guard state == .active else { throw EffectScopeError.inactive(scopeID: id) }
+    let token = UUID()
+    let work = Task {
+      await Self.$executingScope.withValue(id) { await operation() }
+      tasks[token] = nil
+    }
+    tasks[token] = (label, work)
+    return work
+  }
+
   public func acquire(
     label: String,
     _ operation: @Sendable () async throws -> EffectDisposer
@@ -76,16 +104,27 @@ public actor EffectScope {
     guard state == .active else {
       throw EffectScopeError.inactive(scopeID: id)
     }
-    let disposer = try await operation()
+    let token = UUID()
+    acquisitions[token] = label
+    defer {
+      acquisitions[token] = nil
+      if acquisitions.isEmpty {
+        drained?.resume()
+        drained = nil
+      }
+    }
+    let disposer = try await Self.$executingScope.withValue(id) { try await operation() }
     do {
       try add(label: label, dispose: disposer)
     } catch {
-      try? await disposer()
+      do { try await Self.$executingScope.withValue(id) { try await disposer() } }
+      catch { lateFailures.append("\(label): \(error.localizedDescription)") }
       throw error
     }
   }
 
   public func dispose() async throws {
+    if Self.executingScope == id { throw KernelLifecycleError.recursiveMutation }
     if state == .disposed {
       return
     }
@@ -97,11 +136,18 @@ public actor EffectScope {
       state = .disposing
       let pending = Array(entries.reversed())
       entries.removeAll(keepingCapacity: false)
+      let running = tasks.values.map(\.task)
+      for task in running { task.cancel() }
       let createdTask = Task {
-        var failures: [String] = []
+        for task in running { await task.value }
+        if !acquisitions.isEmpty {
+          await withCheckedContinuation { drained = $0 }
+        }
+        var failures = lateFailures
+        lateFailures.removeAll()
         for entry in pending {
           do {
-            try await entry.dispose()
+            try await Self.$executingScope.withValue(id) { try await entry.dispose() }
           } catch {
             failures.append("\(entry.label): \(error.localizedDescription)")
           }
@@ -124,7 +170,9 @@ public actor EffectScope {
     EffectScopeSnapshot(
       id: id,
       state: state,
-      effects: entries.map { EffectSnapshot(label: $0.label, registrationOrder: $0.order) }
+      effects: entries.map { EffectSnapshot(label: $0.label, registrationOrder: $0.order) },
+      runningTasks: tasks.values.map(\.label).sorted(),
+      pendingAcquisitions: acquisitions.values.sorted()
     )
   }
 }

@@ -4,7 +4,7 @@ A Swift plugin kernel and plugin-based Agent SDK.
 
 Model providers, agent loops, tool providers, sessions, memory, context, permissions, and completion review remain independently replaceable plugins. The kernel has no dependency on the Agent SDK or an inference engine.
 
-**Status:** initial 0.1 release. Swift tools 6.0+, using Swift 5 language mode. Apple platforms: macOS 14+, iOS 17+, visionOS 1+. macOS tests and iOS Simulator builds are validated; visionOS runtime behavior has not yet been tested. Linux and Windows are not supported in this release.
+**Status:** 0.2.0 development branch. Swift tools 6.0+, using Swift 5 language mode. Apple platforms: macOS 14+, iOS 17+, visionOS 1+. macOS tests and iOS Simulator builds are validated; visionOS runtime behavior has not yet been tested. Linux and Windows are not supported in this release.
 
 ## Products
 
@@ -18,11 +18,13 @@ No Node runtime, shell executor, downloadable native plugin loader, UI framework
 
 ## Install
 
-Add `https://github.com/IamWills/iCordis.git` in Xcode's package dependencies, or:
+For the released package, add `https://github.com/IamWills/iCordis.git` in Xcode's package dependencies, or:
 
 ```swift
 .package(url: "https://github.com/IamWills/iCordis.git", from: "0.1.0")
 ```
+
+To try unreleased 0.2 APIs, add this checkout as a local Swift package in Xcode.
 
 Choose only the product you need in your target:
 
@@ -97,7 +99,9 @@ Mount `ToolProviderPlugin` instances to add tools. Use `MemoryProviderPlugin`, `
 
 Chain-of-thought is `StreamEvent.reasoningDelta`, kept off the answer channel unless you mount `WilliamReasoningTranscriptPlugin`. Transcript sentences come from `AgentCopyService`; the loop default is product-neutral, and `WilliamTranscriptCopyPlugin` restores the William voice. `StreamingToolCallAssembler` is the shared tool-call fragment assembler.
 
-For reversible replacement, use `kernel.mount(plugin, conflictPolicy: .replace)`. Unmounting reveals the previous provider. Consumers which cache a service must be reloaded to bind a replacement; resolving a service again reads the current provider. Lifecycle mutations should be awaited and serialized by the composition owner.
+For reversible replacement, use `kernel.mount(plugin, conflictPolicy: .replace)`. Unmounting reveals the previous provider. The kernel serializes lifecycle changes and restarts plugins bound through `requiredServices`, including their dependants. Re-resolve services cached by the host after a replacement. Replacing a model can shut down the running agent loop, so finish any runs you want to preserve first.
+
+On the 0.2 development branch, `try await context.task(label: "watch") { ... }` starts work owned by the plugin. Unload cancels and awaits it before releasing effects. Use `ConfigurablePlugin` and `try await kernel.update(candidate)` for validated configuration changes. See [lifecycle and configuration](Docs/Architecture.md#lifecycle-and-configuration).
 
 ## Compatibility and scope
 

@@ -12,7 +12,51 @@ Events support notification, serial/bail, parallel, transformation and around mi
 
 Kernel mounts are in-process, precompiled Swift code. They are not a security boundary or an executable installer. The initial origin policy permits `builtIn` and `localDevelopment`. A dependency included from an open-source Swift package can be a built-in provider in its host binary.
 
-Serialize lifecycle mutations in the composition owner. Actor isolation protects stored state but does not make multi-await lifecycle transactions atomic. Event handlers should not recursively mutate the lifecycle while awaiting lifecycle dispatch. Provider replacement changes future resolutions; reload consumers that capture a provider at startup.
+## Lifecycle and configuration
+
+The Swift kernel follows the lifecycle model of [@deepseek-ai/cordis 4.3.0](https://www.npmjs.com/package/@deepseek-ai/cordis/v/4.3.0). Each kernel serializes mount, unmount, reload, suspend, resume, update and shutdown. Read-only diagnostics may observe intermediate states. Keep lifecycle mutations in the host. Recursively awaiting a mutation from a lifecycle callback can deadlock a writer, so the kernel rejects same-transaction calls with `KernelLifecycleError.recursiveMutation`. Avoid starting detached work to bypass this check.
+
+Declare captured dependencies in `requiredServices`. The kernel records the providers at activation. Replacing a service restarts its bound consumers and their dependants. Unmounting a hidden provider leaves consumers of the top provider running. A decorator that both requires and provides a service retains its underlying binding. Cyclic replacements are rejected. Optional lookups, direct registry writes and references held outside the plugin graph have no automatic refresh. Reacquire host references after a change.
+
+### Owned work
+
+Inside `apply(to:)`, give background work a label and a cancellation point.
+
+```swift
+try await context.task(label: "watch") {
+  for await change in changes {
+    guard !Task.isCancelled else { break }
+    await handle(change)
+  }
+}
+```
+
+Unload stops accepting new work, cancels and joins managed tasks, waits for in-flight `acquireEffect` operations and releases effects in reverse order. A late acquisition immediately runs its disposer and throws `EffectScopeError.inactive`. Cleanup errors are reported after teardown. Tasks must cooperate with cancellation and acquisitions must finish. Never wait on the owning scope's disposal from its own work. Diagnostics include `runningTasks` and `pendingAcquisitions` for each scope.
+
+### Typed updates
+
+Use a plugin value as the candidate configuration.
+
+```swift
+struct GreetingPlugin: ConfigurablePlugin {
+  static let manifest = PluginManifest(
+    id: PluginID("example.greeting"), name: "Greeting", version: SemanticVersion(1),
+    providedServices: [greeting.id])
+  let text: String
+  enum ValidationError: Error { case empty }
+  func validateConfiguration() async throws {
+    if text.isEmpty { throw ValidationError.empty }
+  }
+  func apply(to context: PluginContext) async throws {
+    try await context.provide(Greeting(text: text), as: greeting)
+  }
+}
+
+try await kernel.mount(GreetingPlugin(text: "Hello"))
+try await kernel.update(GreetingPlugin(text: "Welcome"))
+```
+
+This example uses the greeting service and key from the README in a fresh kernel. Candidates must keep the same concrete plugin type and manifest. Validation runs before disturbing an active instance. By default the kernel restarts the plugin and attempts to restore the previous value if startup fails. A plugin may implement `acceptConfiguration(_:)` to update shared live state and return true without restarting. Keep the same runtime references in the candidate and leave current state intact on false or error. Suspended and unresolved plugins defer validation until activation. Direct writes to `ConfigurationStore` remain independent of this API.
 
 ## Agent services and plugins
 

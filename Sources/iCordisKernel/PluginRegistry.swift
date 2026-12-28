@@ -8,6 +8,7 @@ public enum KernelPluginState: String, Codable, Hashable, Sendable {
   case loading
   case applying
   case active
+  case updating
   case suspending
   case suspended
   case disposing
@@ -74,11 +75,12 @@ public actor PluginRegistry {
     guard var entry = entries[pluginID] else {
       throw PluginContractError.pluginNotMounted(pluginID)
     }
+    let previous = entry.state
     entry.state = state
     entry.missingPlugins = missingPlugins
     entry.missingServices = missingServices
     entry.lastError = error
-    if state == .active {
+    if state == .active && previous != .updating {
       entry.activationCount += 1
     }
     entries[pluginID] = entry

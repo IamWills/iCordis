@@ -63,6 +63,14 @@ public struct PluginContext: Sendable {
     try await scope.effects.add(label: label, dispose: dispose)
   }
 
+  /// Cancelled and joined before the plugin releases its effects.
+  @discardableResult
+  public func task(
+    label: String, operation: @escaping @Sendable () async -> Void
+  ) async throws -> Task<Void, Never> {
+    try await scope.effects.task(label: label, operation: operation)
+  }
+
   public func acquireEffect(
     label: String,
     _ operation: @Sendable () async throws -> EffectDisposer

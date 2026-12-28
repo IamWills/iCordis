@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- Follow the lifecycle model of `@deepseek-ai/cordis` 4.3.0 in Swift. Serialize lifecycle mutations and reject recursive writes.
+- Add scope-owned tasks, cancellation and draining, late acquisition cleanup and diagnostic labels.
+- Refresh required service consumers and transitive dependants on provider changes. Reject cyclic replacements and continue teardown after cleanup failures.
+- Add `ConfigurablePlugin` and `Kernel.update(_:)` with validation, in-place acceptance, restart and rollback. Include `.updating` in exhaustive switches over `KernelPluginState`.
+- Hosts should re-resolve cached services after replacement. Restarting an agent loop can cancel active runs.
+
 ## 0.1.3
 
 - Add `StreamEvent.reasoningDelta` so chain-of-thought is a stream branch. The default presentation does not write it into the answer channel; mount `WilliamReasoningTranscriptPlugin` to keep `<reasoning>` transcript markers.
